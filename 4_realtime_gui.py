@@ -28,9 +28,10 @@ N_SAMPLES      = int(SAMPLE_RATE * DURATION)
 N_MFCC         = 13
 HOP_LENGTH     = 512          # MFCC hop length (egitimle ayni)
 CHUNK          = 1024         # PyAudio tampon boyutu
-THRESHOLD      = 0.55         # Pozitif olasılık eşiği
+THRESHOLD      = 0.60         # Pozitif olasılık eşiği
 CALIBRATION_S  = 2.0          # Kalibrasyon suresi (saniye)
 COOLDOWN_S     = 2.0          # Algılama sonrası bekleme süresi (saniye)
+CONSEC_CHUNKS  = 3            # Kayıt başlatmak için ardışık yüksek enerjili chunk sayısı
 
 MODEL_PATH     = "wake_word_model.joblib"
 SCALER_PATH    = "scaler.joblib"
@@ -39,12 +40,19 @@ PCA_PATH       = "pca.joblib"
 
 
 def extract_mfcc(audio: np.ndarray) -> np.ndarray:
-    """MFCC + Delta + Delta2 = 3081 boyutlu duzlesmis ozellik vektoru."""
+    """MFCC + Delta + Delta2 istatistikleri = 156 boyutlu ozellik vektoru."""
     y = audio.astype(np.float32)
     mfcc = librosa.feature.mfcc(y=y, sr=SAMPLE_RATE, n_mfcc=N_MFCC, hop_length=HOP_LENGTH)
     delta = librosa.feature.delta(mfcc)
     delta2 = librosa.feature.delta(mfcc, order=2)
-    return np.concatenate([mfcc.flatten(), delta.flatten(), delta2.flatten()])
+
+    features = []
+    for matrix in [mfcc, delta, delta2]:
+        features.append(np.mean(matrix, axis=1))
+        features.append(np.std(matrix, axis=1))
+        features.append(np.min(matrix, axis=1))
+        features.append(np.max(matrix, axis=1))
+    return np.concatenate(features)
 
 
 class WakeWordDetector:
@@ -82,8 +90,8 @@ class WakeWordDetector:
 
         mean_energy = np.mean(energies)
         std_energy = np.std(energies)
-        self.energy_thresh = mean_energy + 2.0 * std_energy
-        self.energy_thresh = max(self.energy_thresh, 0.005)
+        self.energy_thresh = mean_energy + 3.0 * std_energy
+        self.energy_thresh = max(self.energy_thresh, 0.01)
         print(f"Kalibrasyon tamamlandı: eşik = {self.energy_thresh:.5f} "
               f"(ortalama={mean_energy:.5f}, std={std_energy:.5f})")
 
@@ -121,6 +129,7 @@ class WakeWordDetector:
         # Dinamik energy threshold kalibrasyonu
         self._calibrate_energy(stream)
         print("Mikrofon dinleniyor...")
+        consecutive = 0  # ardışık yüksek enerjili chunk sayacı
 
         while self.running:
             try:
@@ -130,14 +139,22 @@ class WakeWordDetector:
 
                 # Cooldown süresindeyse atla
                 if time.time() < self.cooldown_until:
+                    consecutive = 0
                     continue
 
                 # Enerji kontrolü
                 chunk_energy = np.sqrt(np.mean(chunk ** 2))
                 if chunk_energy < self.energy_thresh:
+                    consecutive = 0
+                    continue
+
+                # Ardışık chunk kontrolü (rastgele spike'ları filtrele)
+                consecutive += 1
+                if consecutive < CONSEC_CHUNKS:
                     continue
 
                 # Ses algılandı → 2.5 saniye kaydet
+                consecutive = 0
                 print(f"  Ses algılandı (enerji={chunk_energy:.4f}), kayıt yapılıyor...")
                 audio = self._record_fixed(stream, chunk)
 

@@ -1,6 +1,7 @@
 """
 Adım 1: MFCC Özellik Çıkarımı ve CSV Oluşturma
-- Tüm ses dosyalarından MFCC + Delta + Delta-Delta frame'leri çıkarılır (flattened)
+- Tüm ses dosyalarından MFCC + Delta + Delta-Delta istatistikleri çıkarılır
+- Her katsayı için mean/std/min/max hesaplanır (pozisyondan bağımsız)
 - Veri artırma: gürültü, pitch, stretch, gain, time shift, arka plan karıştırma, kombine
 - Negatif örnekler de artırılarak veri dengesi sağlanır
 - Sonuç features.csv olarak kaydedilir
@@ -27,9 +28,10 @@ NEGATIVE_DIR  = "data/negative/Not_Hey_Pakize"
 OUTPUT_CSV    = "features.csv"
 # ─────────────────────────────────────────────────────────────────────────────
 
-# Toplam frame ve ozellik sayisi
-N_FRAMES   = 1 + int(np.floor(N_SAMPLES / HOP_LENGTH))   # 79
-N_FEATURES = N_MFCC * N_FRAMES * 3                        # 13 * 79 * 3 = 3081
+# Istatistik fonksiyonlari ve toplam ozellik sayisi
+STAT_NAMES = ["mean", "std", "min", "max"]
+N_STATS    = len(STAT_NAMES)
+N_FEATURES = N_MFCC * N_STATS * 3   # 13 * 4 * 3 = 156
 
 
 def pad_or_crop(audio: np.ndarray, target_len: int) -> np.ndarray:
@@ -43,16 +45,22 @@ def pad_or_crop(audio: np.ndarray, target_len: int) -> np.ndarray:
 
 def extract_mfcc(audio: np.ndarray, sr: int = SAMPLE_RATE) -> np.ndarray:
     """
-    MFCC + Delta + Delta2: tum frame'leri duzlestirerek (flatten) cikarir.
-    13 MFCC x 79 frame = 1027
-    13 Delta x 79 frame = 1027
-    13 Delta2 x 79 frame = 1027
-    Toplam: 3081 boyut
+    MFCC + Delta + Delta2 istatistikleri.
+    Her katsayı için frame'ler üzerinden mean/std/min/max hesaplanır.
+    13 katsayı x 4 istatistik x 3 (MFCC+Delta+Delta2) = 156 boyut
+    Pozisyondan bağımsız — sesin 2.5s'nin neresinde söylendiği farketmez.
     """
     mfcc = librosa.feature.mfcc(y=audio, sr=sr, n_mfcc=N_MFCC, hop_length=HOP_LENGTH)
     delta = librosa.feature.delta(mfcc)
     delta2 = librosa.feature.delta(mfcc, order=2)
-    return np.concatenate([mfcc.flatten(), delta.flatten(), delta2.flatten()])
+
+    features = []
+    for matrix in [mfcc, delta, delta2]:
+        features.append(np.mean(matrix, axis=1))
+        features.append(np.std(matrix, axis=1))
+        features.append(np.min(matrix, axis=1))
+        features.append(np.max(matrix, axis=1))
+    return np.concatenate(features)
 
 
 def load_audio(path: str) -> np.ndarray:
@@ -196,27 +204,26 @@ def process_folder(folder: str, label: int, aug_list: list, aug_count: int) -> l
 
 
 def _vec_to_dict(vec: np.ndarray) -> dict:
-    """Duzlesmis ozellik vektorunu sozluge cevir."""
+    """Istatistiksel ozellik vektorunu sozluge cevir."""
     d = {}
     names = ["MFCC", "Delta", "Delta2"]
-    n_frames = len(vec) // (N_MFCC * 3)
     idx = 0
     for name in names:
-        for coeff in range(N_MFCC):
-            for frame in range(n_frames):
-                d[f"{name}_c{coeff+1}_f{frame+1}"] = vec[idx]
+        for stat in STAT_NAMES:
+            for coeff in range(N_MFCC):
+                d[f"{name}_{stat}_c{coeff+1}"] = vec[idx]
                 idx += 1
     return d
 
 
 def main():
     print("=" * 60)
-    print("MFCC + Delta + Delta2 Flattened Ozellik Cikarimi")
+    print("MFCC + Delta + Delta2 Istatistiksel Ozellik Cikarimi")
     print(f"  Ornekleme hizi : {SAMPLE_RATE} Hz")
     print(f"  Ses suresi     : {DURATION} s ({N_SAMPLES} ornek)")
     print(f"  Hop length     : {HOP_LENGTH}")
-    print(f"  Frame sayisi   : {N_FRAMES}")
-    print(f"  Ozellik sayisi : {N_FEATURES} / ses")
+    print(f"  Istatistikler  : {STAT_NAMES}")
+    print(f"  Ozellik sayisi : {N_FEATURES} / ses  (13 x 4 x 3)")
     print(f"  Pozitif aug    : {POS_AUG} | Negatif aug: {NEG_AUG}")
     print("=" * 60)
 
