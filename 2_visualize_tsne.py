@@ -17,7 +17,7 @@ def main():
     print("features.csv yükleniyor...")
     df = pd.read_csv(CSV_PATH)
 
-    feature_cols = [c for c in df.columns if c.startswith("MFCC_")]
+    feature_cols = [c for c in df.columns if c not in ("dosya", "etiket")]
     X = df[feature_cols].values
     y = df["etiket"].values
 

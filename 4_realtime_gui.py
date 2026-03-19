@@ -3,10 +3,9 @@ Adım 4: Gerçek Zamanlı Uyandırma Kelimesi Algılama – Tkinter Arayüzü
 
 Çalışma mantığı:
   - Başlangıçta 2 saniye ortam gürültüsü kalibrasyonu yapılır
-  - Mikrofon sürekli dinlenir, son 2.5s ring buffer'da tutulur (sliding window)
-  - Konuşma algılandığında (enerji eşiği) buffer'daki pencere modele gönderilir
-  - Output smoothing: son N tahminin ortalaması eşiği geçerse tetiklenir
-  - Cooldown: algılama sonrası 2.5s beklenir, tekrarlı tetikleme önlenir
+  - Mikrofon sürekli dinlenir (chunk chunk)
+  - Konuşma algılandığında (enerji eşiği) 2.5 saniyelik kayıt yapılır
+  - Kayıt modele gönderilir, tahmin yapılır
   - "Hey Pakize" algılanırsa ekran yeşil yanar
 """
 
@@ -14,7 +13,6 @@ import tkinter as tk
 from tkinter import font as tkfont
 import threading
 import queue
-import collections
 import time
 import numpy as np
 import librosa
@@ -30,10 +28,9 @@ N_SAMPLES      = int(SAMPLE_RATE * DURATION)
 N_MFCC         = 13
 HOP_LENGTH     = 512          # MFCC hop length (egitimle ayni)
 CHUNK          = 1024         # PyAudio tampon boyutu
-THRESHOLD      = 0.60         # Pozitif olasılık eşiği
+THRESHOLD      = 0.55         # Pozitif olasılık eşiği
 CALIBRATION_S  = 2.0          # Kalibrasyon suresi (saniye)
-SMOOTHING_N    = 3            # Hareketli ortalama pencere boyutu
-COOLDOWN_S     = 2.5          # Algılama sonrası bekleme süresi (saniye)
+COOLDOWN_S     = 2.0          # Algılama sonrası bekleme süresi (saniye)
 
 MODEL_PATH     = "wake_word_model.joblib"
 SCALER_PATH    = "scaler.joblib"
@@ -60,24 +57,12 @@ class WakeWordDetector:
         self.model         = joblib.load(MODEL_PATH)
         self.scaler        = joblib.load(SCALER_PATH)
         self.pca           = joblib.load(PCA_PATH)
-
-        # Ring buffer: son 2.5s'lik sesi sürekli tutar
-        buffer_maxlen = int(np.ceil(N_SAMPLES / CHUNK))
-        self.ring_buffer  = collections.deque(maxlen=buffer_maxlen)
-
-        # Output smoothing: son N tahminin ortalaması
-        self.prob_history  = collections.deque(maxlen=SMOOTHING_N)
-
-        # Cooldown: algılama sonrası bekleme
         self.cooldown_until = 0.0
-
         print("Model, scaler ve PCA yüklendi.")
 
     def start(self):
         self.running = True
         self.cooldown_until = 0.0
-        self.ring_buffer.clear()
-        self.prob_history.clear()
         threading.Thread(target=self._listen_loop, daemon=True).start()
 
     def stop(self):
@@ -97,10 +82,31 @@ class WakeWordDetector:
 
         mean_energy = np.mean(energies)
         std_energy = np.std(energies)
-        self.energy_thresh = mean_energy + 3 * std_energy
-        self.energy_thresh = max(self.energy_thresh, 0.001)
+        self.energy_thresh = mean_energy + 2.0 * std_energy
+        self.energy_thresh = max(self.energy_thresh, 0.005)
         print(f"Kalibrasyon tamamlandı: eşik = {self.energy_thresh:.5f} "
               f"(ortalama={mean_energy:.5f}, std={std_energy:.5f})")
+
+    def _record_fixed(self, stream, first_chunk: np.ndarray) -> np.ndarray:
+        """Tetikleyen chunk dahil 2.5 saniyelik ses kaydet."""
+        frames = [first_chunk]
+        remaining_samples = N_SAMPLES - len(first_chunk)
+        remaining_chunks = int(np.ceil(remaining_samples / CHUNK))
+
+        for _ in range(remaining_chunks):
+            if not self.running:
+                break
+            raw = stream.read(CHUNK, exception_on_overflow=False)
+            chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+            frames.append(chunk)
+
+        audio = np.concatenate(frames)
+        # Tam 2.5s'ye ayarla
+        if len(audio) < N_SAMPLES:
+            audio = np.pad(audio, (0, N_SAMPLES - len(audio)))
+        else:
+            audio = audio[:N_SAMPLES]
+        return audio
 
     def _listen_loop(self):
         pa = pyaudio.PyAudio()
@@ -114,16 +120,15 @@ class WakeWordDetector:
 
         # Dinamik energy threshold kalibrasyonu
         self._calibrate_energy(stream)
-        print("Mikrofon dinleniyor (sliding window)...")
+        print("Mikrofon dinleniyor...")
 
         while self.running:
             try:
-                # Chunk oku ve ring buffer'a ekle
+                # Chunk oku
                 raw = stream.read(CHUNK, exception_on_overflow=False)
                 chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
-                self.ring_buffer.append(chunk)
 
-                # Cooldown süresindeyse tahmin yapma, sadece buffer'ı doldur
+                # Cooldown süresindeyse atla
                 if time.time() < self.cooldown_until:
                     continue
 
@@ -132,21 +137,9 @@ class WakeWordDetector:
                 if chunk_energy < self.energy_thresh:
                     continue
 
-                # Buffer yeterince dolmamışsa bekle
-                if len(self.ring_buffer) < self.ring_buffer.maxlen:
-                    continue
-
-                # Ring buffer'dan 2.5s pencere al
-                audio = np.concatenate(list(self.ring_buffer))
-                if len(audio) < N_SAMPLES:
-                    audio = np.pad(audio, (0, N_SAMPLES - len(audio)))
-                else:
-                    audio = audio[-N_SAMPLES:]  # son 2.5s'yi al
-
-                # Blok enerjisi kontrol
-                energy = np.sqrt(np.mean(audio ** 2))
-                if energy < self.energy_thresh:
-                    continue
+                # Ses algılandı → 2.5 saniye kaydet
+                print(f"  Ses algılandı (enerji={chunk_energy:.4f}), kayıt yapılıyor...")
+                audio = self._record_fixed(stream, chunk)
 
                 # Tahmin yap
                 features = extract_mfcc(audio).reshape(1, -1)
@@ -154,22 +147,18 @@ class WakeWordDetector:
                 features_s = self.pca.transform(features_s)
                 prob = self.model.predict_proba(features_s)[0][1]
 
-                # Output smoothing
-                self.prob_history.append(prob)
-                smoothed = np.mean(self.prob_history)
-
-                print(f"  Enerji={energy:.4f}  Ham={prob:.3f}  Smoothed={smoothed:.3f}")
-                self.queue.put(smoothed)
+                print(f"  Olasılık: {prob:.3f}")
+                self.queue.put(prob)
 
                 # Eşik aşıldıysa cooldown başlat
-                if smoothed >= THRESHOLD:
+                if prob >= THRESHOLD:
                     print(f"  >>> HEY PAKİZE ALGILANDI! (cooldown {COOLDOWN_S}s)")
                     self.cooldown_until = time.time() + COOLDOWN_S
-                    self.ring_buffer.clear()
-                    self.prob_history.clear()
 
             except Exception as e:
+                import traceback
                 print(f"Dinleme hatası: {e}")
+                traceback.print_exc()
                 time.sleep(0.1)
 
         stream.stop_stream()
@@ -324,5 +313,10 @@ class WakeWordApp(tk.Tk):
 
 
 if __name__ == "__main__":
-    app = WakeWordApp()
-    app.mainloop()
+    try:
+        app = WakeWordApp()
+        app.mainloop()
+    except Exception as e:
+        print(f"HATA: {e}")
+        import traceback
+        traceback.print_exc()
