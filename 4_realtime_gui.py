@@ -90,8 +90,9 @@ class WakeWordDetector:
 
         mean_energy = np.mean(energies)
         std_energy = np.std(energies)
-        self.energy_thresh = mean_energy + 3.0 * std_energy
-        self.energy_thresh = max(self.energy_thresh, 0.01)
+        # Eşiği daha hassas yapmak için çarpanı 3.0'dan 1.5'e düşürdük
+        self.energy_thresh = mean_energy + 1.5 * std_energy
+        self.energy_thresh = max(self.energy_thresh, 0.005)
         print(f"Kalibrasyon tamamlandı: eşik = {self.energy_thresh:.5f} "
               f"(ortalama={mean_energy:.5f}, std={std_energy:.5f})")
 
